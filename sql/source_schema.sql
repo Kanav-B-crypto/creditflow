@@ -27,6 +27,7 @@ CREATE TABLE transactions (
     txn_type     TEXT,
     category     TEXT,
     channel      TEXT,
+    status       TEXT,
     ingested_at  TIMESTAMP DEFAULT NOW()
 );
 

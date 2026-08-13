@@ -29,7 +29,11 @@ def parse_multi_timestamp(col):
 
 def parse_money(col):
     """'Rs.45,000.00' / '  4500.00  ' / '45,000.00'  ->  45000.00"""
-    stripped = F.regexp_replace(F.trim(col), r"[^0-9.\-]", "")
+    # Strip the currency prefix FIRST. The generic filter below keeps '.'
+    # as valid, so 'Rs.45,000.00' would otherwise become '.45000.00' -
+    # two decimal points, and the cast silently returns null.
+    no_prefix = F.regexp_replace(F.trim(col), r"(?i)^rs\.?\s*", "")
+    stripped = F.regexp_replace(no_prefix, r"[^0-9.\-]", "")
     return F.when(stripped != "", stripped.cast("decimal(14,2)"))
 
 
@@ -73,8 +77,12 @@ def clean_transactions(df: DataFrame) -> DataFrame:
         .withColumn("txn_type", F.upper(F.trim(F.col("txn_type"))))
         .withColumn("category", F.lower(F.trim(F.col("category"))))
         .withColumn("channel", F.upper(F.trim(F.col("channel"))))
+        # 3% of rows predate the status field. Absent status is not the same
+        # as a failure, so we default to SUCCESS rather than nulling - a null
+        # would silently deflate every bounce count downstream.
+        .withColumn("status", F.coalesce(F.upper(F.trim(F.col("status"))), F.lit("SUCCESS")))
         .select("txn_ref", "customer_id", "txn_date", "amount",
-                "txn_type", "category", "channel")
+                "txn_type", "category", "channel", "status")
     )
 
 

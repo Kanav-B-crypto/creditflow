@@ -43,53 +43,122 @@ def messy_amount(value: float) -> str:
 
 
 def build_customers():
+    """
+    Returns rows plus a hidden behavioural profile per customer.
+
+    The profile never lands in the database - it's the invisible truth that
+    drives how their transactions look. Real customers differ; without this,
+    every aggregate comes out identical and the scorer has nothing to
+    separate people on.
+    """
     rows = []
+    profiles = {}
+
     for i in range(1, N_CUSTOMERS + 1):
         cid = f"CUST_{i:05d}"
+        employment = random.choice(EMPLOYMENT)
+        is_salaried = "salar" in employment.lower()
 
-        # 8% missing income -> forces an imputation decision downstream
-        income = None if random.random() < 0.08 else f"{random.randint(15000, 250000)}"
+        # Most people never bounce. A small tail bounces a lot.
+        bounce_rate = random.choices(
+            [0.00, 0.05, 0.25, 0.55],
+            weights=[55, 25, 15, 5],
+        )[0]
 
-        # 2% impossible ages -> forces a validity rule
+        # Salaried people get paid every month; self-employed income is patchy.
+        salary_months = random.randint(10, 12) if is_salaried else random.randint(2, 8)
+
+        profiles[cid] = {
+            "bounce_rate": bounce_rate,
+            "salary_months": salary_months,
+            "has_loan": random.random() < 0.6,      # 60% already service an EMI
+            "base_salary": random.randint(15000, 250000),
+        }
+
+        income = None if random.random() < 0.08 else str(profiles[cid]["base_salary"])
         age = random.choice([0, -5, 150]) if random.random() < 0.02 else random.randint(21, 65)
 
-        # trailing whitespace on some cities
         city = fake.city()
         if random.random() < 0.15:
             city = f" {city} "
 
         opened = fake.date_between(start_date="-8y", end_date="-6m")
 
-        rows.append((
-            cid, fake.name(), city, age, income,
-            random.choice(EMPLOYMENT), messy_date(opened),
-        ))
-    return rows
+        rows.append((cid, fake.name(), city, age, income, employment, messy_date(opened)))
+
+    return rows, profiles
 
 
-def build_transactions(customer_ids):
+def messy_status(value: str) -> str:
+    """Same mess treatment as everything else: inconsistent case, some nulls."""
+    r = random.random()
+    if r < 0.03:
+        return None                    # legacy rows predate the status field
+    if r < 0.08:
+        return value.lower()
+    return value
+
+
+def build_transactions(profiles):
+    """
+    Three kinds of transaction, generated per customer so the aggregates
+    downstream actually differ between people:
+
+      salary credits - monthly for stable earners, patchy for the rest
+      EMI debits     - monthly, failing at that customer's bounce rate
+      misc spending  - background noise
+
+    category and txn_type are now coupled (salary is always a CREDIT, EMI
+    always a DEBIT), because the previous independent draw produced
+    nonsense like a salary debit.
+    """
     rows = []
     today = date.today()
+    counter = 0
 
-    for i in range(N_TRANSACTIONS):
-        # 1% orphans: transactions pointing at customers that don't exist
-        if random.random() < 0.01:
-            cid = f"CUST_9{random.randint(1000, 9999)}"
-        else:
-            cid = random.choice(customer_ids)
+    def ref():
+        nonlocal counter
+        counter += 1
+        return f"TXN{counter:07d}"
 
-        txn_date = today - timedelta(days=random.randint(0, 365))
-        txn_type = random.choices(["CREDIT", "DEBIT"], weights=[30, 70])[0]
-        amount = random.uniform(100, 90000)
+    def month_ago(m, day_jitter=3):
+        return today - timedelta(days=30 * m + random.randint(0, day_jitter))
 
-        rows.append((
-            f"TXN{i:07d}", cid, messy_date(txn_date), messy_amount(amount),
-            txn_type, random.choice(CATEGORIES), random.choice(CHANNELS),
-        ))
+    for cid, p in profiles.items():
+        # --- salary credits ---
+        for m in random.sample(range(12), p["salary_months"]):
+            amt = p["base_salary"] * random.uniform(0.95, 1.05)
+            rows.append((ref(), cid, messy_date(month_ago(m)), messy_amount(amt),
+                         "CREDIT", "salary", "NEFT", messy_status("SUCCESS")))
+
+        # --- EMI debits, some of which bounce ---
+        if p["has_loan"]:
+            emi_amt = p["base_salary"] * random.uniform(0.08, 0.30)
+            for m in range(12):
+                failed = random.random() < p["bounce_rate"]
+                rows.append((ref(), cid, messy_date(month_ago(m, 2)),
+                             messy_amount(emi_amt), "DEBIT", "emi", "IMPS",
+                             messy_status("FAILED" if failed else "SUCCESS")))
+
+        # --- everyday spending ---
+        for _ in range(random.randint(8, 24)):
+            cat = random.choice(["upi", "atm", "bills", "shopping", "insurance"])
+            amt = random.uniform(100, 25000)
+            # ~1% of ordinary payments fail for technical reasons
+            status = "FAILED" if random.random() < 0.01 else "SUCCESS"
+            rows.append((ref(), cid, messy_date(month_ago(random.randint(0, 11), 29)),
+                         messy_amount(amt), "DEBIT", cat,
+                         random.choice(CHANNELS), messy_status(status)))
+
+    # 1% orphans: transactions for customers not in the customer extract
+    for _ in range(int(len(rows) * 0.01)):
+        ghost = f"CUST_9{random.randint(1000, 9999)}"
+        rows.append((ref(), ghost, messy_date(month_ago(random.randint(0, 11))),
+                     messy_amount(random.uniform(100, 50000)), "DEBIT",
+                     random.choice(CATEGORIES), random.choice(CHANNELS), "SUCCESS"))
 
     # 3% exact duplicates: the classic double-posting bug
-    dupes = random.sample(rows, k=int(len(rows) * 0.03))
-    rows.extend(dupes)
+    rows.extend(random.sample(rows, k=int(len(rows) * 0.03)))
     random.shuffle(rows)
     return rows
 
@@ -102,7 +171,7 @@ def main():
             print("Creating schema...")
             cur.execute(schema)
 
-            customers = build_customers()
+            customers, profiles = build_customers()
             print(f"Inserting {len(customers)} customers...")
             execute_batch(cur, """
                 INSERT INTO customers
@@ -111,13 +180,13 @@ def main():
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
             """, customers, page_size=500)
 
-            txns = build_transactions([c[0] for c in customers])
+            txns = build_transactions(profiles)
             print(f"Inserting {len(txns)} transactions (incl. duplicates)...")
             execute_batch(cur, """
                 INSERT INTO transactions
                   (txn_ref, customer_id, txn_date, amount,
-                   txn_type, category, channel)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                   txn_type, category, channel, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """, txns, page_size=1000)
 
         conn.commit()
